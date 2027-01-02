@@ -1,0 +1,165 @@
+name: Build and Release
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 编译并生成安装包
+        id: build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = ($env:GITHUB_REPOSITORY -split '/')[-1]
+          switch ($name) {
+            'KK_TouchPlus' { $entry = 'src/TouchPlus.cs' }
+            'KK_FreeDance' { $entry = 'src/Plugin.cs' }
+            default { throw "Unsupported repository: $name" }
+          }
+          $code = Get-Content -LiteralPath $entry -Raw -Encoding utf8
+          if ($code -notmatch '\[BepInPlugin\([^)]*?,\s*"(\d+\.\d+\.\d+)"\s*\)\]') {
+            throw "Cannot read BepInPlugin version from $entry"
+          }
+          $version = $Matches[1]
+          $tag = "v$version"
+          $dance = $name -eq 'KK_FreeDance'
+          $root = Join-Path $env:RUNNER_TEMP "refs-$name"
+          $managed = Join-Path $root 'Koikatu_Data/Managed'
+          $core = Join-Path $root 'BepInEx/core'
+          $plugins = Join-Path $root 'BepInEx/plugins'
+          $console = Join-Path $plugins 'Console'
+          $out = Join-Path $env:RUNNER_TEMP "release-$name"
+          foreach ($dir in @($managed,$core,$console,$out)) {
+            [void][IO.Directory]::CreateDirectory($dir)
+          }
+
+          # 只提取指定的编译引用，不需要安装游戏。
+          $feeds = @{
+            kk = 'https://pkgs.dev.azure.com/IllusionMods/Nuget/_packaging/IllusionMods/nuget/v3/flat2'
+            nuget = 'https://api.nuget.org/v3-flatcontainer'
+          }
+          function Get-ReferencePackage($feed, $id, $ver, $digest, $dest, $files) {
+            $uri = "$($feeds[$feed])/$id/$ver/$id.$ver.nupkg"
+            $file = Join-Path $root "$id.nupkg"
+            Write-Host "Fetching $id $ver"
+            curl.exe --fail --silent --show-error --location --retry 3 --max-time 120 --output $file $uri
+            if ($LASTEXITCODE -ne 0) { throw "Download failed: $id" }
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $digest) {
+              throw "SHA256 mismatch: $id"
+            }
+            $package = [IO.Compression.ZipFile]::OpenRead($file)
+            try {
+              foreach ($stem in $files.Split(',')) {
+                $entryPath = if ($id -eq 'microsoft.netframework.referenceassemblies.net35') {
+                  "build/.NETFramework/v3.5/$stem.dll"
+                } else { "lib/net35/$stem.dll" }
+                $hits = @($package.Entries | Where-Object { $_.FullName -ieq $entryPath })
+                if ($hits.Count -ne 1) { throw "$id is missing $entryPath" }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($hits[0], (Join-Path $dest "$stem.dll"), $true)
+              }
+            } finally { $package.Dispose() }
+          }
+
+          Get-ReferencePackage nuget microsoft.netframework.referenceassemblies.net35 '1.0.3' 'b16156111a88670d91a757fbd465fcb4856e034b1a4d523ae2c41a470f3578f9' $managed 'mscorlib,System,System.Core'
+          Get-ReferencePackage kk illusionlibs.koikatu.assembly-csharp '2019.4.27.4' '5167cc568f806b6c9388ffc28c422dc454b5d0199a26c7c0de6089545df613b6' $managed Assembly-CSharp
+          Get-ReferencePackage kk illusionlibs.koikatu.assembly-csharp-firstpass '2019.4.27.4' '75e57185439740b2e4b3c4b3466d424cdb4d5217002e962b4c7ce44bf37b6970' $managed Assembly-CSharp-firstpass
+          Get-ReferencePackage kk illusionlibs.koikatu.unityengine '5.6.2.4' '6ae0c4ab3bce1a2c35b913cae702a04cb07aab8c0dc2e79673d40b8876ed8e75' $managed UnityEngine
+          Get-ReferencePackage kk illusionlibs.koikatu.unityengine.ui '5.6.2.4' 'e417582633accc13bfba5190b3b377f593b58ffd17b88aa274be1986f6563281' $managed UnityEngine.UI
+          Get-ReferencePackage kk illusionlibs.bepinex '5.4.22' 'e280ef5843b1ebb771a3eee74e318a7780c56b561752fa01736e2de379d9ccbf' $core BepInEx
+          Get-ReferencePackage kk illusionlibs.bepinex.harmony '2.9.0' 'c6b12c6221cc750dd0c0520dddadb297e482d0849533cf565ff27b023701bcda' $core '0Harmony'
+
+          if ($dance) {
+            Get-ReferencePackage kk illusionmoddingapi.kkapi '1.42.1' 'dc7f66724678a34d4dbc1c0c85e3734a7b75e24eec2dc0cd53ef3c19e203315a' $plugins KKAPI
+            Get-ReferencePackage nuget ironpython '2.7.7' '538ab4b8bb4fea460ed320b50163a3cb0e76cb25ed8e5073e69325832ef96ed9' $console IronPython
+            Get-ReferencePackage nuget dynamiclanguageruntime '1.1.2' '718985b2b68ac77f543a8f4a4fef8a2cc100fc1698dffdb2fab5826dd6f10919' $console 'Microsoft.Dynamic,Microsoft.Scripting,Microsoft.Scripting.Core'
+
+            # MMDD 2.9.4 的四个成员签名，仅供编译，绝不随插件发布。
+            $contract = Join-Path $root 'CharaAnime.cs'
+            @"
+          using UnityEngine;
+          [assembly:System.Reflection.AssemblyVersion("2.9.0.0")]
+          namespace CharaAnime {
+              public class MmddPoseController : MonoBehaviour {
+                  public class SyncSetting {
+                      public SyncSetting(GameObject target, GameObject source, int flags) { throw new System.NotSupportedException(); }
+                      public void DoSync() { throw new System.NotSupportedException(); }
+                  }
+              }
+              public class CCDIKSolver {
+                  public void Solve() { throw new System.NotSupportedException(); }
+                  public void SolveLeg2() { throw new System.NotSupportedException(); }
+              }
+          }
+          "@ | Set-Content -LiteralPath $contract -Encoding ascii
+            $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+            & $csc /nologo /noconfig /nostdlib+ /target:library "/r:$managed\mscorlib.dll" "/r:$managed\UnityEngine.dll" "/out:$plugins\CharaAnime.dll" $contract
+            if ($LASTEXITCODE -ne 0) { throw 'CharaAnime reference compilation failed' }
+            & ./build.ps1 -GameRoot $root
+            $built = "build/$name.dll"
+            $zipName = "$($name)_$($version)_Release.zip"
+          } else {
+            & ./Build.ps1 -Game $root
+            $built = "bin/$name.dll"
+            $zipName = "$name-$tag.zip"
+          }
+
+          $dll = Join-Path $out "$name.dll"
+          Copy-Item -LiteralPath $built -Destination $dll
+          $assembly = [Reflection.AssemblyName]::GetAssemblyName($dll)
+          if ($assembly.Name -ne $name) { throw "Wrong assembly: $assembly" }
+          $stage = Join-Path $out 'install'
+          [void][IO.Directory]::CreateDirectory("$stage/BepInEx/plugins")
+          Copy-Item -LiteralPath $dll -Destination "$stage/BepInEx/plugins/"
+          if ($dance) {
+            Copy-Item -LiteralPath INSTALL.md,CHANGELOG.md,THIRD_PARTY_NOTICES.md -Destination $stage
+          }
+          $zip = Join-Path $out $zipName
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip)
+          Get-FileHash -LiteralPath $dll,$zip -Algorithm SHA256
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "dll=$dll" >> $env:GITHUB_OUTPUT
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+      - name: 发布 DLL 和安装包
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+          DLL_FILE: ${{ steps.build.outputs.dll }}
+          ZIP_FILE: ${{ steps.build.outputs.zip }}
+          PLUGIN: ${{ steps.build.outputs.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $ref = "refs/tags/$tag"
+          $assets = @($env:DLL_FILE, $env:ZIP_FILE)
+          if (git tag --list $tag) {
+            $commit = git rev-parse "$ref^{commit}"
+            if ($commit -ne $env:GITHUB_SHA) { throw "Tag $tag points to another commit. Bump the plugin version first." }
+          }
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            $notes = "将 ZIP 解压到 Koikatu 游戏根目录，或单独将 DLL 放入 BepInEx/plugins。依赖和使用方法见仓库 README。"
+            if ($env:PLUGIN -eq 'KK_FreeDance') { $notes += ' 运行时需要完整的 MMDD 2.9.4 环境。' }
+            gh release create $tag @assets --target $env:GITHUB_SHA --title "$env:PLUGIN $tag" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed' }
+
